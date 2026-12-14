@@ -1,0 +1,139 @@
+name: Auto journal post on push
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Collect commit messages
+        id: commits
+        run: |
+          # Get all commit messages in this push (excluding merge commits)
+          MESSAGES=$(git log --no-merges --format="%s" ${{ github.event.before }}..${{ github.sha }} 2>/dev/null || git log --no-merges --format="%s" -5)
+          echo "messages<<EOF" >> $GITHUB_OUTPUT
+          echo "$MESSAGES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          COUNT=$(echo "$MESSAGES" | grep -c . || true)
+          echo "count=$COUNT" >> $GITHUB_OUTPUT
+
+      - name: Skip if no meaningful commits
+        if: steps.commits.outputs.count == '0'
+        run: |
+          echo "No commits to journal. Skipping."
+          exit 0
+
+      - name: Post to journal
+        env:
+          PORTFOLIO_URL: ${{ secrets.PORTFOLIO_URL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+        run: |
+          # Login
+          LOGIN=$(curl -sf -X POST "$PORTFOLIO_URL/api/admin/login" \
+            -H "Content-Type: application/json" \
+            -H "Origin: $PORTFOLIO_URL" \
+            -c /tmp/cookies.txt \
+            -d "{\"password\":\"$ADMIN_PASSWORD\"}")
+          echo "Login response: $LOGIN"
+
+          # Fetch current content
+          CONTENT=$(curl -sf "$PORTFOLIO_URL/api/admin/content" \
+            -H "Origin: $PORTFOLIO_URL" \
+            -b /tmp/cookies.txt)
+
+          REVISION=$(echo $CONTENT | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['revision'])")
+          DATA=$(echo $CONTENT | python3 -c "import sys,json; d=json.load(sys.stdin); print(json.dumps(d['content']))")
+
+          # Build the new post
+          DATE=$(date -u +%Y-%m-%d)
+          PUSH_SHA="${{ github.sha }}"
+          SHORT_SHA="${PUSH_SHA:0:7}"
+          BRANCH="${{ github.ref_name }}"
+
+          MESSAGES="${{ steps.commits.outputs.messages }}"
+
+          # Build markdown body from commit messages
+          BODY="## What changed\n\n"
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            BODY="${BODY}- ${line}\n"
+          done <<< "$MESSAGES"
+          BODY="${BODY}\n\n---\n\nCommit: \`${SHORT_SHA}\` on \`${BRANCH}\`"
+
+          # Build post title
+          FIRST_MSG=$(echo "$MESSAGES" | head -1)
+          TITLE="Update: ${FIRST_MSG}"
+
+          # Build new post object
+          NEW_POST=$(python3 -c "
+          import json, sys, uuid, datetime
+
+          messages = '''$MESSAGES'''.strip().split('\n')
+          messages = [m.strip() for m in messages if m.strip()]
+
+          title = 'Update: ' + messages[0] if messages else 'Weekly update'
+          if len(title) > 80:
+              title = title[:77] + '...'
+
+          summary = 'Changes pushed on $DATE: ' + ', '.join(messages[:3])
+          if len(messages) > 3:
+              summary += f' and {len(messages)-3} more.'
+          if len(summary) > 200:
+              summary = summary[:197] + '...'
+
+          body_lines = ['## What shipped\n']
+          for m in messages:
+              body_lines.append(f'- {m}')
+          body_lines.append(f'\n---\n\nCommit: \`$SHORT_SHA\` on \`$BRANCH\`')
+          body = '\n'.join(body_lines)
+
+          post = {
+              'id': str(uuid.uuid4()),
+              'title': title,
+              'summary': summary,
+              'projectId': '',
+              'status': 'note',
+              'date': '$DATE',
+              'coverUrl': '',
+              'published': True,
+              'body': body
+          }
+          print(json.dumps(post))
+          ")
+
+          # Merge new post into content
+          UPDATED=$(python3 -c "
+          import json, sys
+
+          content = json.loads('''$DATA'''.replace(\"'\", \"'\"))
+          new_post = $NEW_POST
+          posts = content.get('posts', [])
+          posts.insert(0, new_post)
+          content['posts'] = posts
+          print(json.dumps({'content': content, 'revision': $REVISION}))
+          ")
+
+          # Publish
+          RESULT=$(curl -sf -X PUT "$PORTFOLIO_URL/api/admin/content" \
+            -H "Content-Type: application/json" \
+            -H "Origin: $PORTFOLIO_URL" \
+            -b /tmp/cookies.txt \
+            -d "$UPDATED")
+
+          echo "Publish result: $RESULT"
+
+          # Logout
+          curl -sf -X POST "$PORTFOLIO_URL/api/admin/logout" \
+            -H "Content-Type: application/json" \
+            -H "Origin: $PORTFOLIO_URL" \
+            -b /tmp/cookies.txt \
+            -d "{}" || true
+
+          echo "Journal post created for push $SHORT_SHA"
